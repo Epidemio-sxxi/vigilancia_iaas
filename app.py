@@ -7,6 +7,10 @@ import os
 import unicodedata
 from datetime import datetime
 from typing import Optional, List
+from pathlib import Path
+from rediaas_private import require_active_access, service_account_info
+
+APP_ROOT = Path(__file__).resolve().parent
 
 # ---------------- Configuración global ----------------
 st.set_page_config(layout="wide", page_title="Monitoreo de IAAS - REDIAAS")
@@ -83,10 +87,9 @@ hr { border-color: #2a2a2a !important; }
 # ---------------- Encabezado institucional ----------------
 col1, col2, col3 = st.columns([1, 6, 1])
 with col1:
-    st.image(
-        "https://raw.githubusercontent.com/Epidemio-sxxi/vigilancia_iaas/main/assets/imss_logo.png",
-        width=90,
-    )
+    logo = APP_ROOT / "assets" / "imss_logo.png"
+    if logo.is_file():
+        st.image(str(logo), width=90)
 with col2:
     st.markdown(
         """
@@ -97,121 +100,99 @@ with col2:
         unsafe_allow_html=True,
     )
 with col3:
-    st.image(
-        "https://raw.githubusercontent.com/Epidemio-sxxi/vigilancia_iaas/main/assets/residencia_epi_logo.png",
-        width=90,
-    )
+    logo = APP_ROOT / "assets" / "residencia_epi_logo.png"
+    if logo.is_file():
+        st.image(str(logo), width=90)
 
 # ======================================================
 #     Conexión a Google Sheets / Drive
 # ======================================================
-SHEET_ID = st.secrets.get(
-    "sheet_id",
-    os.environ.get("REDIAAS_SHEET_ID", "1dXRRepFI6l3t6kW6pZ3BJo1G63EESINCUOd6L98V9E0"),
-)
+def _setting(name, env_name, default=""):
+    try:
+        return str(st.secrets.get(name, os.environ.get(env_name, default)) or "").strip()
+    except Exception:
+        return str(os.environ.get(env_name, default) or "").strip()
 
-# Carpeta de Drive donde Apps Script guarda historico1, historico2, ...
-HIST_FOLDER_ID = st.secrets.get(
-    "hist_folder_id",
-    os.environ.get("REDIAAS_HIST_FOLDER_ID", "1S-AgZ5YvxTbCmrMMlG69nUi8UOOM0yqk"),
-)
 
-# Nota: la pestaña operativa del día se llama **"Viglancia"** (sin segunda i).
-# Dejamos compatibilidad con "Vigilancia" por si en algún entorno existe así.
-DEFAULT_SHEET_GID_MAP = {
-    "Viglancia": st.secrets.get("gid_viglancia", os.environ.get("REDIAAS_GID_VIGLANCIA", "0")),
-    "Vigilancia": st.secrets.get("gid_vigilancia", os.environ.get("REDIAAS_GID_VIGILANCIA", "0")),
-    "Histórico":  st.secrets.get("gid_historico",  os.environ.get("REDIAAS_GID_HISTORICO",  "0")),
-}
+SHEET_ID = _setting("sheet_id", "REDIAAS_SHEET_ID")
 
+# El permiso vigente es solo para la hoja. El archivo de Drive es opcional y
+# nunca se consulta sin una habilitación posterior, específica y explícita.
+try:
+    _include_archives = st.secrets.get("vigilancia", {}).get("include_archived_history") is True
+except Exception:
+    _include_archives = False
+HIST_FOLDER_ID = _setting("hist_folder_id", "REDIAAS_HIST_FOLDER_ID") if _include_archives else ""
+
+# Se conserva la firma de las funciones previas, sin usar GID ni CSV público.
+DEFAULT_SHEET_GID_MAP = {}
 GS_READY = False
 DRIVE_READY = False
-_gs_err: Optional[str] = None
+_GC = None
+_DRIVE = None
 
 
 def _get_sa_info():
-    sa = st.secrets.get("gcp_service_account")
-    if not sa or not isinstance(sa, dict) or not sa.get("client_email"):
-        raise RuntimeError("Falta st.secrets['gcp_service_account'] (JSON del Service Account)")
-    return sa
+    return service_account_info(st)
 
 
-try:
-    import gspread
-    from google.oauth2.service_account import Credentials as GA_Credentials
-    from googleapiclient.discovery import build
-
-    SCOPE = [
-        "https://www.googleapis.com/auth/spreadsheets.readonly",
-        "https://www.googleapis.com/auth/drive.readonly",
-    ]
-
-    def _google_creds():
-        creds_dict = _get_sa_info()
-        return GA_Credentials.from_service_account_info(creds_dict, scopes=SCOPE)
-
-    def _gc_client():
-        return gspread.authorize(_google_creds())
-
-    def _drive_service():
-        return build("drive", "v3", credentials=_google_creds())
-
-    _ = st.secrets.get("gcp_service_account")
-    GS_READY = True
-    DRIVE_READY = True
-
-except Exception as e1:
-    _gs_err = str(e1)
+def _init_private_connections():
+    """Solo se llama tras autenticar y autorizar al usuario de vigilancia."""
+    global GS_READY, DRIVE_READY, _GC, _DRIVE
+    GS_READY = DRIVE_READY = False
+    _GC = _DRIVE = None
+    if not SHEET_ID:
+        raise RuntimeError("Acceso de vigilancia no configurado.")
     try:
-        import gspread  # type: ignore
-        from oauth2client.service_account import ServiceAccountCredentials  # type: ignore
-
-        SCOPE = [
-            "https://www.googleapis.com/auth/spreadsheets.readonly",
-            "https://www.googleapis.com/auth/drive.readonly",
-        ]
-
-        def _legacy_creds():
-            creds_dict = _get_sa_info()
-            return ServiceAccountCredentials.from_json_keyfile_dict(creds_dict, SCOPE)
-
-        def _gc_client():
-            return gspread.authorize(_legacy_creds())
-
-        # En fallback legado mantenemos desactivada Drive API.
-        def _drive_service():
-            raise RuntimeError("Drive API no disponible en fallback OAuth2 legacy.")
-
-        _ = st.secrets.get("gcp_service_account")
+        import gspread
+        from google.oauth2.service_account import Credentials as GA_Credentials
+        scope = ["https://www.googleapis.com/auth/spreadsheets.readonly"]
+        creds = GA_Credentials.from_service_account_info(_get_sa_info(), scopes=scope)
+        _GC = gspread.authorize(creds)
         GS_READY = True
-        DRIVE_READY = False
-    except Exception as e2:
-        _gs_err = f"OAuth error: {e1} | {e2}"
-        GS_READY = False
-        DRIVE_READY = False
-
-
-def _leer_csv_publico(sheet_id: str, gid: str) -> pd.DataFrame:
-    url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
-    return pd.read_csv(url)
-
-
-@st.cache_data(ttl=10, show_spinner=False)
-def _leer_tab(sheet_id: str, tab_name: str, gid_map: dict) -> pd.DataFrame:
-    """Lee una pestaña por nombre; si falla, intenta por CSV usando el gid del nombre dado."""
-    if GS_READY:
+    except Exception:
+        raise RuntimeError("Acceso de servicio no disponible.") from None
+    if HIST_FOLDER_ID:
+        # Solo para una futura carpeta expresamente autorizada.
         try:
-            gc = _gc_client()
-            sh = gc.open_by_key(sheet_id)
-            ws = sh.worksheet(tab_name)
-            data = ws.get_all_records()
-            df = pd.DataFrame(data)
+            from googleapiclient.discovery import build
+            drive_creds = GA_Credentials.from_service_account_info(
+                _get_sa_info(), scopes=["https://www.googleapis.com/auth/drive.readonly"])
+            _DRIVE = build("drive", "v3", credentials=drive_creds, cache_discovery=False)
+            DRIVE_READY = True
         except Exception:
-            gid = str(gid_map.get(tab_name, "0"))
-            df = _leer_csv_publico(sheet_id, gid)
-    else:
-        gid = str(gid_map.get(tab_name, "0"))
-        df = _leer_csv_publico(sheet_id, gid)
+            # Sin acceso a archivos archivados, se conserva la hoja autorizada.
+            _DRIVE = None
+            DRIVE_READY = False
+
+
+def _gc_client():
+    if not GS_READY or _GC is None:
+        raise RuntimeError("Acceso de servicio no disponible.")
+    return _GC
+
+
+def _drive_service():
+    if not DRIVE_READY or _DRIVE is None or not HIST_FOLDER_ID:
+        raise RuntimeError("Archivo de Drive no disponible.")
+    return _DRIVE
+
+
+def _leer_tab(sheet_id: str, tab_name: str, gid_map: dict) -> pd.DataFrame:
+    """Lee exclusivamente mediante las credenciales de solo lectura."""
+    from gspread.exceptions import WorksheetNotFound
+    if not GS_READY or not sheet_id:
+        raise RuntimeError("Acceso de servicio no disponible.")
+    try:
+        gc = _gc_client()
+        sh = gc.open_by_key(sheet_id)
+        ws = sh.worksheet(tab_name)
+        df = pd.DataFrame(ws.get_all_records())
+    except WorksheetNotFound:
+        # El llamador solo puede intentar el nombre alternativo de la hoja.
+        raise
+    except Exception:
+        raise RuntimeError("No se pudo consultar la hoja autorizada.") from None
 
     if df.empty:
         return df
@@ -235,27 +216,27 @@ def _leer_tab(sheet_id: str, tab_name: str, gid_map: dict) -> pd.DataFrame:
 
 
 def get_vigilancia(gid_map: dict) -> pd.DataFrame:
-    """Devuelve la hoja operativa del día.
-    Preferimos "Viglancia"; si no existe, probamos "Vigilancia"; si ninguna, DataFrame vacío.
-    """
-    df = _leer_tab(SHEET_ID, "Viglancia", gid_map)  # Intento 1
-    if not df.empty:
-        return df
-    df = _leer_tab(SHEET_ID, "Vigilancia", gid_map)  # Intento 2
-    return df
+    """Usa el nombre actual; solo prueba el alternativo si no existe pestaña."""
+    from gspread.exceptions import WorksheetNotFound
+    try:
+        return _leer_tab(SHEET_ID, "Viglancia", gid_map)
+    except WorksheetNotFound:
+        try:
+            return _leer_tab(SHEET_ID, "Vigilancia", gid_map)
+        except WorksheetNotFound:
+            raise RuntimeError("No se encontró la pestaña operativa autorizada.") from None
 
 
 def get_historico(gid_map: dict) -> pd.DataFrame:
     return _leer_tab(SHEET_ID, "Histórico", gid_map)
 
 
-@st.cache_data(ttl=300, show_spinner=False)
 def listar_archivos_historicos(folder_id: str) -> List[dict]:
     """
     Lista spreadsheets dentro de la carpeta de históricos.
     Regresa [{'id': ..., 'name': ..., 'createdTime': ...}, ...]
     """
-    if not DRIVE_READY:
+    if not DRIVE_READY or not folder_id or folder_id != HIST_FOLDER_ID:
         return []
 
     try:
@@ -285,7 +266,6 @@ def listar_archivos_historicos(folder_id: str) -> List[dict]:
         return []
 
 
-@st.cache_data(ttl=300, show_spinner=False)
 def leer_historico_por_id(spreadsheet_id: str) -> pd.DataFrame:
     if not GS_READY:
         return pd.DataFrame()
@@ -317,7 +297,6 @@ def leer_historico_por_id(spreadsheet_id: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=300, show_spinner=False)
 def get_historico_total(gid_map: dict, folder_id: str) -> pd.DataFrame:
     """
     Une:
@@ -326,18 +305,15 @@ def get_historico_total(gid_map: dict, folder_id: str) -> pd.DataFrame:
     """
     frames = []
 
-    # Histórico activo del spreadsheet principal
-    try:
-        df_actual = get_historico(gid_map)
-        if df_actual is not None and not df_actual.empty:
-            df_actual = df_actual.copy()
-            df_actual["__origen_hist__"] = "principal"
-            frames.append(df_actual)
-    except Exception:
-        pass
+    # Histórico activo del archivo principal, siempre bajo acceso autorizado.
+    df_actual = get_historico(gid_map)
+    if df_actual is not None and not df_actual.empty:
+        df_actual = df_actual.copy()
+        df_actual["__origen_hist__"] = "principal"
+        frames.append(df_actual)
 
-    # Históricos archivados en carpeta de Drive
-    archivos = listar_archivos_historicos(folder_id)
+    # Archivos solo si se autorizan expresamente en la configuración en futuro.
+    archivos = listar_archivos_historicos(folder_id) if folder_id and DRIVE_READY else []
     for f in archivos:
         df_arch = leer_historico_por_id(f["id"])
         if df_arch is not None and not df_arch.empty:
@@ -405,21 +381,21 @@ def contar_iaas_totales(df: pd.DataFrame) -> int:
     cols = _iaas_cols(df)
     if not cols:
         return 0
-    return int(df[cols].applymap(_es_si).sum(axis=1).sum())
+    return int(df[cols].map(_es_si).sum(axis=1).sum())
 
 
 def contar_pacientes_con_iaas(df: pd.DataFrame) -> int:
     cols = _iaas_cols(df)
     if not cols:
         return 0
-    return int(df[cols].applymap(_es_si).any(axis=1).sum())
+    return int(df[cols].map(_es_si).any(axis=1).sum())
 
 
 def contar_cultivos_si(df: pd.DataFrame) -> int:
     cols = [c for c in ["cultivo_1", "cultivo_2", "cultivo_3", "cultivo_4"] if c in df.columns]
     if not cols:
         return 0
-    return int(df[cols].applymap(_es_si).sum(axis=1).sum())
+    return int(df[cols].map(_es_si).sum(axis=1).sum())
 
 
 def contar_microorganismos_si(df: pd.DataFrame) -> int:
@@ -515,7 +491,9 @@ def stat_card(value: int, label: str, color_bg: str, icon: str):
 
 def modulo_riesgo():
     from rediaas_historico_anual import render_historico
-    render_historico(st, _darken_plot, root=os.path.dirname(os.path.abspath(__file__)))
+    render_historico(st, _darken_plot, root=APP_ROOT)
+    st.button("🔙 Regresar al menú principal", key="rediaas_hist_back",
+              on_click=lambda: st.session_state.update(menu=None))
 
 def modulo_riesgo_legacy():
     st.subheader("🛏️ Mapa de Riesgo de IAAS por Cama")
@@ -573,18 +551,28 @@ def modulo_riesgo_legacy():
 
 def modulo_vigilancia():
     st.subheader("🔍 Vigilancia Activa por Sector Hospitalario")
-
-    gid_map = DEFAULT_SHEET_GID_MAP  # sin UI
-
-    # --------- Fila 1: Selector (angosto) y, si aplica, plano a la derecha ---------
-    st.markdown("#### Selecciona el sector del hospital:")
-
-    # FIX: selector siempre muestra todos los pisos base
+    st.button("🔙 Regresar al menú principal", key="rediaas_active_back",
+              on_click=lambda: st.session_state.update(menu=None))
+    if not require_active_access(st):
+        return
     try:
+        _init_private_connections()
+        gid_map = DEFAULT_SHEET_GID_MAP
         df_vig_opts = get_vigilancia(gid_map)
+        if df_vig_opts.empty:
+            st.info("La hoja de vigilancia autorizada está vacía; no se presentan cifras.")
+            return
+        if "piso" not in df_vig_opts.columns:
+            st.error("La hoja autorizada no tiene la estructura esperada.")
+            return
+        _render_vigilancia(df_vig_opts, gid_map)
     except Exception:
-        df_vig_opts = pd.DataFrame()
+        # No se exponen excepciones de Google, credenciales, IDs ni datos.
+        st.error("No fue posible consultar la vigilancia activa. Verifica el acceso institucional o solicita apoyo al administrador.")
 
+
+def _render_vigilancia(df_vig_opts, gid_map):
+    st.markdown("#### Selecciona el sector del hospital:")
     piso_col = None
     if not df_vig_opts.empty:
         cols_norm = {str(c).strip().lower(): c for c in df_vig_opts.columns}
@@ -613,8 +601,7 @@ def modulo_vigilancia():
         )
 
     # --------- Preparamos data filtrada según selección ---------
-    df_vig = get_vigilancia(gid_map)
-    df_vig = df_vig.copy()
+    df_vig = df_vig_opts.copy()
     df_vig = filtra_por_piso(df_vig, plano_sel)
     df_censo = df_vig[_es_paciente(df_vig)].copy()
 
@@ -624,9 +611,9 @@ def modulo_vigilancia():
         with col_sel:
             st.empty()
         with col_plano:
-            imagen_path = os.path.join("data/planos", f"{plano_sel}.png")
-            if os.path.exists(imagen_path):
-                st.image(imagen_path, use_container_width=True, caption=f"Plano sector {plano_sel}")
+            imagen_path = APP_ROOT / "data" / "planos" / f"{plano_sel}.png"
+            if plano_sel in ORDER_PISOS and plano_sel != "UCI" and imagen_path.is_file():
+                st.image(str(imagen_path), use_container_width=True, caption=f"Plano sector {plano_sel}")
             else:
                 st.caption("No hay imagen para este sector. (Coloca un PNG en data/planos con el nombre del piso).")
 
@@ -639,7 +626,6 @@ def modulo_vigilancia():
         mostrar_curva_captura   = st.checkbox("Captura en INOSO", value=False, key="cb_inoso")
         mostrar_reporte_cult    = st.checkbox("Reporte de cultivos", value=False, key="cb_cult")
         mostrar_censo           = st.checkbox("Censo nominal", value=False, key="cb_censo")
-        st.button("🔙 Regresar al menú principal", on_click=lambda: st.session_state.update(menu=None))
 
     with col_right:
         # ===== Información general =====
@@ -713,8 +699,8 @@ def modulo_vigilancia():
                         fig_inc.update_xaxes(type="category", tickangle=-30)
                         st.plotly_chart(fig_inc, use_container_width=True)
                         st.caption(f"Incidencia diaria por fecha de inicio – Vista: {plano_sel}.")
-            except Exception as e:
-                st.error(f"No se pudo calcular la curva epidémica: {e}")
+            except Exception:
+                st.error("No se pudo calcular la curva epidémica. Verifica el acceso o los datos autorizados.")
 
         # --- Captura en INOSO por fec_captura_1..4 (Histórico total) ---
         if mostrar_curva_captura:
@@ -766,8 +752,8 @@ def modulo_vigilancia():
                         fig_cap.update_xaxes(type="category", tickangle=-30)
                         st.plotly_chart(fig_cap, use_container_width=True)
                         st.caption(f"Capturas diarias en INOSO – Vista: {plano_sel}.")
-            except Exception as e:
-                st.error(f"No se pudo calcular la captura INOSO: {e}")
+            except Exception:
+                st.error("No se pudo calcular la captura INOSO. Verifica el acceso o los datos autorizados.")
 
         # --- Reporte de cultivos ---
         if mostrar_reporte_cult:
@@ -831,8 +817,8 @@ def modulo_vigilancia():
                         drop_cols = {"Unnamed: 0", "index", "no_cultivo", "cultivo", "fec_ingreso"}
                         cols = [c for c in df_lab.columns if c not in drop_cols]
                         st.dataframe(df_lab[cols], use_container_width=True)
-            except Exception as e:
-                st.error(f"No se pudo generar el reporte de cultivos: {e}")
+            except Exception:
+                st.error("No se pudo generar el reporte de cultivos. Verifica el acceso o los datos autorizados.")
 
         # --- Censo nominal ---
         if mostrar_censo:
@@ -844,7 +830,7 @@ def modulo_vigilancia():
                 else:
                     cols_iaas = _iaas_cols(df_v)
                     if cols_iaas:
-                        df_v = df_v[df_v[cols_iaas].applymap(_es_si).any(axis=1)]
+                        df_v = df_v[df_v[cols_iaas].map(_es_si).any(axis=1)]
                     keep = [
                         "cama", "status_paciente", "servicio", "fec_ingreso", "ap_paterno", "ap_materno", "nombre", "nss",
                         "ag_med", "edad", "sexo", "iaas_1", "iaas_2", "iaas_3", "iaas_4",
@@ -856,8 +842,8 @@ def modulo_vigilancia():
                         st.info("No se encontraron las columnas esperadas para el censo.")
                     else:
                         st.dataframe(df_v[cols_finales], use_container_width=True)
-            except Exception as e:
-                st.error(f"No se pudo mostrar el censo nominal: {e}")
+            except Exception:
+                st.error("No se pudo mostrar el censo nominal. Verifica el acceso o los datos autorizados.")
 
     # --------- Cintilla de actualización ---------
     import os as _os
@@ -890,10 +876,10 @@ if st.session_state.menu is None:
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         st.markdown("###")
-        if st.button("📊 Histórico de IAAS por cama", use_container_width=True):
-            st.session_state.menu = "riesgo"
-        if st.button("🔍 Vigilancia activa", use_container_width=True):
-            st.session_state.menu = "vigilancia"
+        st.button("📊 Histórico de IAAS por cama", use_container_width=True,
+                  on_click=lambda: st.session_state.update(menu="riesgo"))
+        st.button("🔍 Vigilancia activa", use_container_width=True,
+                  on_click=lambda: st.session_state.update(menu="vigilancia"))
 
 elif st.session_state.menu == "riesgo":
     modulo_riesgo()

@@ -85,7 +85,17 @@ def render_historico(st, darken=lambda fig:fig, root="."):
         st.dataframe(counts.rename(columns={"tipo":"Tipo de IAAS","registros_iaas":"Registros"}),hide_index=True,use_container_width=True)
     with t3:
         st.caption("La asignación se verifica únicamente con código exacto y fechas compatibles. El sector histórico es el del catálogo vigente; no prueba adquisición en esa cama.")
-        bed=d["bed"]; bed=bed[bed.anio.eq(year)]
+        # La fuente histórica puede indicar solo 2B/3B/4B; el catálogo vigente
+        # distingue Norte/Sur. El código de cama es único, y su sector se toma
+        # únicamente del catálogo vigente (no se inventa ubicación histórica).
+        bed=d["bed"]; bed=bed[bed.anio.eq(year)].copy()
+        bed["cama"]=bed.cama.str.strip().str.upper()
+        bed=bed.rename(columns={"piso":"piso_original"}).merge(
+            coords[["cama","piso"]], on="cama", how="left", validate="many_to_one"
+        )
+        unmapped=int(bed.loc[bed.piso.isna(),"registros_iaas"].sum())
+        if unmapped:
+            st.warning(f"{unmapped} registros asociados a cama no se ubican en el catálogo vigente; no se pintan en el mapa.")
         available=set(coords.piso.unique())
         floors=[x for x in ORDER if x in available]+sorted(available-set(ORDER))
         if not floors:
@@ -96,7 +106,17 @@ def render_historico(st, darken=lambda fig:fig, root="."):
             st.info("UCI remodelada: falta plano ratificado. Se muestran únicamente registros con localización verificada.")
             st.dataframe(bed[bed.piso.eq(floor)][["cama","registros_iaas"]],hide_index=True,use_container_width=True)
             return
-        p=coords[coords.piso.eq(floor)].merge(bed[bed.piso.eq(floor)][["cama","registros_iaas"]],on="cama",how="left",validate="1:1")
+        # El plano del sector se muestra como referencia local y separada. Las
+        # coordenadas de catálogo son de rejilla; no se han calibrado a píxeles.
+        plano=Path(root)/"data"/"planos"/f"{floor}.png"
+        if floor in ORDER and plano.is_file():
+            with st.expander("Ver plano del sector (referencia visual)"):
+                st.image(str(plano), use_container_width=True,
+                         caption="El plano es una referencia visual; los puntos del gráfico de camas no están superpuestos ni calibrados a la imagen.")
+        bed_sector=(bed[bed.piso.eq(floor)].groupby("cama",as_index=False)
+                    .registros_iaas.sum())
+        st.caption(f"Registros asignados a camas de este sector: {int(bed_sector.registros_iaas.sum())}.")
+        p=coords[coords.piso.eq(floor)].merge(bed_sector,on="cama",how="left",validate="1:1")
         fig=go.Figure()
         n=p[p.registros_iaas.isna()]
         if not n.empty:
@@ -104,7 +124,7 @@ def render_historico(st, darken=lambda fig:fig, root="."):
                 name="Sin registro asignado",marker={"size":22,"color":"#8a9099"},hovertemplate="Cama %{text}<br>Sin registro asignado<extra></extra>"))
         y=p[p.registros_iaas.notna()]
         if not y.empty:
-            fig.add_trace(go.Scatter(x=y.coord_x,y=y.coord_y,text=y.cama,customdata=y.registros_iaas.astype(int),
+            fig.add_trace(go.Scatter(x=y.coord_x,y=y.coord_y,text=y.cama,customdata=y.registros_iaas.astype(int).tolist(),
                 mode="markers+text",textposition="top center",name="Localización verificada",
                 marker={"size":26,"color":y.registros_iaas,"colorscale":"YlOrRd","cmin":0,
                         "cmax":max(1,int(bed.registros_iaas.max())),"showscale":True,"colorbar":{"title":"Registros"}},
