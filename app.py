@@ -7,6 +7,12 @@ import os
 import unicodedata
 from datetime import datetime
 from typing import Optional, List
+from pathlib import Path
+from rediaas_private import require_active_access, service_account_info
+from rediaas_mapa_activo import (read_worksheet_matrix, parse_dates, build_snapshot,
+    summary, active_source_positions, render_active_map, deduplicated_event_curve)
+
+APP_ROOT = Path(__file__).resolve().parent
 
 # ---------------- Configuración global ----------------
 st.set_page_config(layout="wide", page_title="Monitoreo de IAAS - REDIAAS")
@@ -83,10 +89,9 @@ hr { border-color: #2a2a2a !important; }
 # ---------------- Encabezado institucional ----------------
 col1, col2, col3 = st.columns([1, 6, 1])
 with col1:
-    st.image(
-        "https://raw.githubusercontent.com/Epidemio-sxxi/vigilancia_iaas/main/assets/imss_logo.png",
-        width=90,
-    )
+    logo = APP_ROOT / "assets" / "imss_logo.png"
+    if logo.is_file():
+        st.image(str(logo), width=90)
 with col2:
     st.markdown(
         """
@@ -97,121 +102,99 @@ with col2:
         unsafe_allow_html=True,
     )
 with col3:
-    st.image(
-        "https://raw.githubusercontent.com/Epidemio-sxxi/vigilancia_iaas/main/assets/residencia_epi_logo.png",
-        width=90,
-    )
+    logo = APP_ROOT / "assets" / "residencia_epi_logo.png"
+    if logo.is_file():
+        st.image(str(logo), width=90)
 
 # ======================================================
 #     Conexión a Google Sheets / Drive
 # ======================================================
-SHEET_ID = st.secrets.get(
-    "sheet_id",
-    os.environ.get("REDIAAS_SHEET_ID", "1dXRRepFI6l3t6kW6pZ3BJo1G63EESINCUOd6L98V9E0"),
-)
+def _setting(name, env_name, default=""):
+    try:
+        return str(st.secrets.get(name, os.environ.get(env_name, default)) or "").strip()
+    except Exception:
+        return str(os.environ.get(env_name, default) or "").strip()
 
-# Carpeta de Drive donde Apps Script guarda historico1, historico2, ...
-HIST_FOLDER_ID = st.secrets.get(
-    "hist_folder_id",
-    os.environ.get("REDIAAS_HIST_FOLDER_ID", "1S-AgZ5YvxTbCmrMMlG69nUi8UOOM0yqk"),
-)
 
-# Nota: la pestaña operativa del día se llama **"Viglancia"** (sin segunda i).
-# Dejamos compatibilidad con "Vigilancia" por si en algún entorno existe así.
-DEFAULT_SHEET_GID_MAP = {
-    "Viglancia": st.secrets.get("gid_viglancia", os.environ.get("REDIAAS_GID_VIGLANCIA", "0")),
-    "Vigilancia": st.secrets.get("gid_vigilancia", os.environ.get("REDIAAS_GID_VIGILANCIA", "0")),
-    "Histórico":  st.secrets.get("gid_historico",  os.environ.get("REDIAAS_GID_HISTORICO",  "0")),
-}
+SHEET_ID = _setting("sheet_id", "REDIAAS_SHEET_ID")
 
+# El permiso vigente es solo para la hoja. El archivo de Drive es opcional y
+# nunca se consulta sin una habilitación posterior, específica y explícita.
+try:
+    _include_archives = st.secrets.get("vigilancia", {}).get("include_archived_history") is True
+except Exception:
+    _include_archives = False
+HIST_FOLDER_ID = _setting("hist_folder_id", "REDIAAS_HIST_FOLDER_ID") if _include_archives else ""
+
+# Se conserva la firma de las funciones previas, sin usar GID ni CSV público.
+DEFAULT_SHEET_GID_MAP = {}
 GS_READY = False
 DRIVE_READY = False
-_gs_err: Optional[str] = None
+_GC = None
+_DRIVE = None
 
 
 def _get_sa_info():
-    sa = st.secrets.get("gcp_service_account")
-    if not sa or not isinstance(sa, dict) or not sa.get("client_email"):
-        raise RuntimeError("Falta st.secrets['gcp_service_account'] (JSON del Service Account)")
-    return sa
+    return service_account_info(st)
 
 
-try:
-    import gspread
-    from google.oauth2.service_account import Credentials as GA_Credentials
-    from googleapiclient.discovery import build
-
-    SCOPE = [
-        "https://www.googleapis.com/auth/spreadsheets.readonly",
-        "https://www.googleapis.com/auth/drive.readonly",
-    ]
-
-    def _google_creds():
-        creds_dict = _get_sa_info()
-        return GA_Credentials.from_service_account_info(creds_dict, scopes=SCOPE)
-
-    def _gc_client():
-        return gspread.authorize(_google_creds())
-
-    def _drive_service():
-        return build("drive", "v3", credentials=_google_creds())
-
-    _ = st.secrets.get("gcp_service_account")
-    GS_READY = True
-    DRIVE_READY = True
-
-except Exception as e1:
-    _gs_err = str(e1)
+def _init_private_connections():
+    """Solo se llama tras autenticar y autorizar al usuario de vigilancia."""
+    global GS_READY, DRIVE_READY, _GC, _DRIVE
+    GS_READY = DRIVE_READY = False
+    _GC = _DRIVE = None
+    if not SHEET_ID:
+        raise RuntimeError("Acceso de vigilancia no configurado.")
     try:
-        import gspread  # type: ignore
-        from oauth2client.service_account import ServiceAccountCredentials  # type: ignore
-
-        SCOPE = [
-            "https://www.googleapis.com/auth/spreadsheets.readonly",
-            "https://www.googleapis.com/auth/drive.readonly",
-        ]
-
-        def _legacy_creds():
-            creds_dict = _get_sa_info()
-            return ServiceAccountCredentials.from_json_keyfile_dict(creds_dict, SCOPE)
-
-        def _gc_client():
-            return gspread.authorize(_legacy_creds())
-
-        # En fallback legado mantenemos desactivada Drive API.
-        def _drive_service():
-            raise RuntimeError("Drive API no disponible en fallback OAuth2 legacy.")
-
-        _ = st.secrets.get("gcp_service_account")
+        import gspread
+        from google.oauth2.service_account import Credentials as GA_Credentials
+        scope = ["https://www.googleapis.com/auth/spreadsheets.readonly"]
+        creds = GA_Credentials.from_service_account_info(_get_sa_info(), scopes=scope)
+        _GC = gspread.authorize(creds)
         GS_READY = True
-        DRIVE_READY = False
-    except Exception as e2:
-        _gs_err = f"OAuth error: {e1} | {e2}"
-        GS_READY = False
-        DRIVE_READY = False
-
-
-def _leer_csv_publico(sheet_id: str, gid: str) -> pd.DataFrame:
-    url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
-    return pd.read_csv(url)
-
-
-@st.cache_data(ttl=10, show_spinner=False)
-def _leer_tab(sheet_id: str, tab_name: str, gid_map: dict) -> pd.DataFrame:
-    """Lee una pestaña por nombre; si falla, intenta por CSV usando el gid del nombre dado."""
-    if GS_READY:
+    except Exception:
+        raise RuntimeError("Acceso de servicio no disponible.") from None
+    if HIST_FOLDER_ID:
+        # Solo para una futura carpeta expresamente autorizada.
         try:
-            gc = _gc_client()
-            sh = gc.open_by_key(sheet_id)
-            ws = sh.worksheet(tab_name)
-            data = ws.get_all_records()
-            df = pd.DataFrame(data)
+            from googleapiclient.discovery import build
+            drive_creds = GA_Credentials.from_service_account_info(
+                _get_sa_info(), scopes=["https://www.googleapis.com/auth/drive.readonly"])
+            _DRIVE = build("drive", "v3", credentials=drive_creds, cache_discovery=False)
+            DRIVE_READY = True
         except Exception:
-            gid = str(gid_map.get(tab_name, "0"))
-            df = _leer_csv_publico(sheet_id, gid)
-    else:
-        gid = str(gid_map.get(tab_name, "0"))
-        df = _leer_csv_publico(sheet_id, gid)
+            # Sin acceso a archivos archivados, se conserva la hoja autorizada.
+            _DRIVE = None
+            DRIVE_READY = False
+
+
+def _gc_client():
+    if not GS_READY or _GC is None:
+        raise RuntimeError("Acceso de servicio no disponible.")
+    return _GC
+
+
+def _drive_service():
+    if not DRIVE_READY or _DRIVE is None or not HIST_FOLDER_ID:
+        raise RuntimeError("Archivo de Drive no disponible.")
+    return _DRIVE
+
+
+def _leer_tab(sheet_id: str, tab_name: str, gid_map: dict) -> pd.DataFrame:
+    """Lee exclusivamente mediante las credenciales de solo lectura."""
+    from gspread.exceptions import WorksheetNotFound
+    if not GS_READY or not sheet_id:
+        raise RuntimeError("Acceso de servicio no disponible.")
+    try:
+        gc = _gc_client()
+        sh = gc.open_by_key(sheet_id)
+        ws = sh.worksheet(tab_name)
+        df = read_worksheet_matrix(ws.get_all_values(), tab_name)
+    except WorksheetNotFound:
+        # El llamador solo puede intentar el nombre alternativo de la hoja.
+        raise
+    except Exception:
+        raise RuntimeError("No se pudo consultar la hoja autorizada.") from None
 
     if df.empty:
         return df
@@ -229,33 +212,36 @@ def _leer_tab(sheet_id: str, tab_name: str, gid_map: dict) -> pd.DataFrame:
 
     for c in fecha_cols_basicas + fecha_cols_nuevas:
         if c in df.columns:
-            df[c] = pd.to_datetime(df[c], errors="coerce", dayfirst=True)
+            df[c] = parse_dates(df[c])
 
     return df
 
 
 def get_vigilancia(gid_map: dict) -> pd.DataFrame:
-    """Devuelve la hoja operativa del día.
-    Preferimos "Viglancia"; si no existe, probamos "Vigilancia"; si ninguna, DataFrame vacío.
-    """
-    df = _leer_tab(SHEET_ID, "Viglancia", gid_map)  # Intento 1
-    if not df.empty:
-        return df
-    df = _leer_tab(SHEET_ID, "Vigilancia", gid_map)  # Intento 2
-    return df
+    """Usa el nombre actual; solo prueba el alternativo si no existe pestaña."""
+    from gspread.exceptions import WorksheetNotFound
+    try:
+        return _leer_tab(SHEET_ID, "Viglancia", gid_map)
+    except WorksheetNotFound:
+        try:
+            return _leer_tab(SHEET_ID, "Vigilancia", gid_map)
+        except WorksheetNotFound:
+            raise RuntimeError("No se encontró la pestaña operativa autorizada.") from None
 
 
 def get_historico(gid_map: dict) -> pd.DataFrame:
-    return _leer_tab(SHEET_ID, "Histórico", gid_map)
+    df = _leer_tab(SHEET_ID, "Histórico", gid_map)
+    if df.attrs.get("historico_header_repaired"):
+        st.caption("Histórico: se corrigió únicamente el patrón reconocido de encabezados duplicados al leer; no se modificó la hoja fuente.")
+    return df
 
 
-@st.cache_data(ttl=300, show_spinner=False)
 def listar_archivos_historicos(folder_id: str) -> List[dict]:
     """
     Lista spreadsheets dentro de la carpeta de históricos.
     Regresa [{'id': ..., 'name': ..., 'createdTime': ...}, ...]
     """
-    if not DRIVE_READY:
+    if not DRIVE_READY or not folder_id or folder_id != HIST_FOLDER_ID:
         return []
 
     try:
@@ -285,7 +271,6 @@ def listar_archivos_historicos(folder_id: str) -> List[dict]:
         return []
 
 
-@st.cache_data(ttl=300, show_spinner=False)
 def leer_historico_por_id(spreadsheet_id: str) -> pd.DataFrame:
     if not GS_READY:
         return pd.DataFrame()
@@ -294,8 +279,7 @@ def leer_historico_por_id(spreadsheet_id: str) -> pd.DataFrame:
         gc = _gc_client()
         sh = gc.open_by_key(spreadsheet_id)
         ws = sh.worksheet("Histórico")
-        data = ws.get_all_records()
-        df = pd.DataFrame(data)
+        df = read_worksheet_matrix(ws.get_all_values(), "Histórico")
         if df.empty:
             return df
 
@@ -310,14 +294,13 @@ def leer_historico_por_id(spreadsheet_id: str) -> pd.DataFrame:
 
         for c in fecha_cols_basicas + fecha_cols_nuevas:
             if c in df.columns:
-                df[c] = pd.to_datetime(df[c], errors="coerce", dayfirst=True)
+                df[c] = parse_dates(df[c])
 
         return df
     except Exception:
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=300, show_spinner=False)
 def get_historico_total(gid_map: dict, folder_id: str) -> pd.DataFrame:
     """
     Une:
@@ -326,18 +309,15 @@ def get_historico_total(gid_map: dict, folder_id: str) -> pd.DataFrame:
     """
     frames = []
 
-    # Histórico activo del spreadsheet principal
-    try:
-        df_actual = get_historico(gid_map)
-        if df_actual is not None and not df_actual.empty:
-            df_actual = df_actual.copy()
-            df_actual["__origen_hist__"] = "principal"
-            frames.append(df_actual)
-    except Exception:
-        pass
+    # Histórico activo del archivo principal, siempre bajo acceso autorizado.
+    df_actual = get_historico(gid_map)
+    if df_actual is not None and not df_actual.empty:
+        df_actual = df_actual.copy()
+        df_actual["__origen_hist__"] = "principal"
+        frames.append(df_actual)
 
-    # Históricos archivados en carpeta de Drive
-    archivos = listar_archivos_historicos(folder_id)
+    # Archivos solo si se autorizan expresamente en la configuración en futuro.
+    archivos = listar_archivos_historicos(folder_id) if folder_id and DRIVE_READY else []
     for f in archivos:
         df_arch = leer_historico_por_id(f["id"])
         if df_arch is not None and not df_arch.empty:
@@ -350,17 +330,8 @@ def get_historico_total(gid_map: dict, folder_id: str) -> pd.DataFrame:
 
     df = pd.concat(frames, ignore_index=True, sort=False)
 
-    # Deduplicación razonable
-    cols_pref = [
-        "fecha_reporte", "nss", "cama", "nombre", "ap_paterno", "ap_materno",
-        "fec_ingreso", "servicio", "piso"
-    ]
-    cols_dedup = [c for c in cols_pref if c in df.columns]
-
-    if cols_dedup:
-        df = df.drop_duplicates(subset=cols_dedup, keep="last")
-    else:
-        df = df.drop_duplicates()
+    # Solo filas idénticas aquí; la curva agrupa eventos y audita discordancias.
+    df = df.drop_duplicates()
 
     return df
 
@@ -405,21 +376,21 @@ def contar_iaas_totales(df: pd.DataFrame) -> int:
     cols = _iaas_cols(df)
     if not cols:
         return 0
-    return int(df[cols].applymap(_es_si).sum(axis=1).sum())
+    return int(df[cols].map(_es_si).sum(axis=1).sum())
 
 
 def contar_pacientes_con_iaas(df: pd.DataFrame) -> int:
     cols = _iaas_cols(df)
     if not cols:
         return 0
-    return int(df[cols].applymap(_es_si).any(axis=1).sum())
+    return int(df[cols].map(_es_si).any(axis=1).sum())
 
 
 def contar_cultivos_si(df: pd.DataFrame) -> int:
     cols = [c for c in ["cultivo_1", "cultivo_2", "cultivo_3", "cultivo_4"] if c in df.columns]
     if not cols:
         return 0
-    return int(df[cols].applymap(_es_si).sum(axis=1).sum())
+    return int(df[cols].map(_es_si).sum(axis=1).sum())
 
 
 def contar_microorganismos_si(df: pd.DataFrame) -> int:
@@ -514,6 +485,12 @@ def stat_card(value: int, label: str, color_bg: str, icon: str):
 # ======================================================
 
 def modulo_riesgo():
+    from rediaas_historico_anual import render_historico
+    render_historico(st, _darken_plot, root=APP_ROOT)
+    st.button("🔙 Regresar al menú principal", key="rediaas_hist_back",
+              on_click=lambda: st.session_state.update(menu=None))
+
+def modulo_riesgo_legacy():
     st.subheader("🛏️ Mapa de Riesgo de IAAS por Cama")
 
     @st.cache_data
@@ -569,34 +546,32 @@ def modulo_riesgo():
 
 def modulo_vigilancia():
     st.subheader("🔍 Vigilancia Activa por Sector Hospitalario")
-
-    gid_map = DEFAULT_SHEET_GID_MAP  # sin UI
-
-    # --------- Fila 1: Selector (angosto) y, si aplica, plano a la derecha ---------
-    st.markdown("#### Selecciona el sector del hospital:")
-
-    # FIX: selector siempre muestra todos los pisos base
+    st.button("🔙 Regresar al menú principal", key="rediaas_active_back",
+              on_click=lambda: st.session_state.update(menu=None))
+    if not require_active_access(st):
+        return
     try:
+        _init_private_connections()
+        gid_map = DEFAULT_SHEET_GID_MAP
         df_vig_opts = get_vigilancia(gid_map)
+        if df_vig_opts.empty:
+            st.info("La hoja de vigilancia autorizada está vacía; no se presentan cifras.")
+            return
+        if "piso" not in df_vig_opts.columns:
+            st.error("La hoja autorizada no tiene la estructura esperada.")
+            return
+        _render_vigilancia(df_vig_opts, gid_map)
     except Exception:
-        df_vig_opts = pd.DataFrame()
+        # No se exponen excepciones de Google, credenciales, IDs ni datos.
+        st.error("No fue posible consultar la vigilancia activa. Verifica el acceso institucional o solicita apoyo al administrador.")
 
-    piso_col = None
-    if not df_vig_opts.empty:
-        cols_norm = {str(c).strip().lower(): c for c in df_vig_opts.columns}
-        piso_col = cols_norm.get("piso")
 
-    opciones_raw = []
-    if piso_col:
-        opciones_raw = sorted(
-            df_vig_opts[piso_col].dropna().astype(str).map(str.strip).unique()
-        )
-
-    pisos_base = ORDER_PISOS.copy()
-    base_norm = {_norm_piso(p) for p in pisos_base}
-    extras = [o for o in opciones_raw if _norm_piso(o) not in base_norm]
-
-    opciones_sector = ["UMAE completa"] + pisos_base + sorted(extras)
+def _render_vigilancia(df_vig_opts, gid_map):
+    st.markdown("#### Selecciona el sector del hospital:")
+    coords = pd.read_csv(APP_ROOT / "plantilla_coordenadas_camas.csv", dtype={"cama": str})
+    snapshot = build_snapshot(df_vig_opts, coords)
+    available = set(snapshot.beds.piso.unique())
+    opciones_sector = ["UMAE completa"] + [x for x in ORDER_PISOS if x in available] + sorted(available-set(ORDER_PISOS))
 
     col_sel_only = st.columns([1.1])[0]
     with col_sel_only:
@@ -608,23 +583,10 @@ def modulo_vigilancia():
             key="sel_piso"
         )
 
-    # --------- Preparamos data filtrada según selección ---------
-    df_vig = get_vigilancia(gid_map)
-    df_vig = df_vig.copy()
-    df_vig = filtra_por_piso(df_vig, plano_sel)
-    df_censo = df_vig[_es_paciente(df_vig)].copy()
-
-    # Para la vista con plano, mostramos PNG si no es UMAE completa
-    if _norm_piso(plano_sel) not in {"UMAE COMPLETA", "UMAE", "TODOS", "ALL"}:
-        col_sel, col_plano = st.columns([1.1, 3.9])
-        with col_sel:
-            st.empty()
-        with col_plano:
-            imagen_path = os.path.join("data/planos", f"{plano_sel}.png")
-            if os.path.exists(imagen_path):
-                st.image(imagen_path, use_container_width=True, caption=f"Plano sector {plano_sel}")
-            else:
-                st.caption("No hay imagen para este sector. (Coloca un PNG en data/planos con el nombre del piso).")
+    # Cotejo actual por cama exacta; posiciones válidas alimentan solo la vista activa.
+    positions = active_source_positions(snapshot, plano_sel)
+    df_censo = df_vig_opts.reset_index(drop=True).iloc[positions].copy()
+    df_vig = df_censo.copy()
 
     # --------- Fila 2: Izquierda (módulos) + Derecha (info/servicios/contenidos)
     col_left, col_right = st.columns([1.1, 3.9])
@@ -635,139 +597,54 @@ def modulo_vigilancia():
         mostrar_curva_captura   = st.checkbox("Captura en INOSO", value=False, key="cb_inoso")
         mostrar_reporte_cult    = st.checkbox("Reporte de cultivos", value=False, key="cb_cult")
         mostrar_censo           = st.checkbox("Censo nominal", value=False, key="cb_censo")
-        st.button("🔙 Regresar al menú principal", on_click=lambda: st.session_state.update(menu=None))
 
     with col_right:
         # ===== Información general =====
         st.markdown("### Información general")
-        total_pac    = int(len(df_censo))
-        iaas_total   = contar_iaas_totales(df_censo)
-        pacs_iaas    = contar_pacientes_con_iaas(df_censo)
-        cultivos_cnt = contar_cultivos_si(df_vig)
-        micro_cnt    = contar_microorganismos_si(df_vig)
-
-        cA, cB, cB2, cC, cD = st.columns(5)
-        with cA:  stat_card(total_pac, "Total de pacientes",   "#6C63FF", "🛏️")
-        with cB:  stat_card(iaas_total, "IAAS",                 "#2ECC71", "🩺")
-        with cB2: stat_card(pacs_iaas,  "Pacientes con IAAS",   "#E74C3C", "👤")
-        with cC:  stat_card(cultivos_cnt, "Cultivos",           "#1E90FF", "🧪")
-        with cD:  stat_card(micro_cnt,    "Microorganismos",    "#F39C12", "🔬")
+        counts = summary(snapshot, plano_sel)
+        cA,cB,cC = st.columns(3)
+        with cA: stat_card(counts["occupied_verified"], "Camas ocupadas conciliadas", "#6C63FF", "🛏️")
+        with cB: stat_card(counts["confirmed_slots"], "IAAS confirmadas (registros)", "#EF4444", "🩺")
+        with cC: stat_card(counts["occupied_with_confirmed"], "Camas con IAAS confirmada", "#E74C3C", "👤")
+        cD,cE,cF = st.columns(3)
+        with cD: stat_card(counts["signaled_slots"], "IAAS señaladas sin validar (registros)", "#F97316", "⚠️")
+        with cE: stat_card(counts["occupied_extra_precautions"], "Camas con precauciones adicionales", "#A78BFA", "🛡️")
+        with cF: stat_card(counts["occupied_documented_germs"], "Camas con microorganismo documentado", "#F39C12", "🔬")
+        st.caption(f"Catálogo: {counts['catalog_beds']} camas; {counts['no_census_record']} sin registro en censo; {counts['excluded_discordance']} con discordancia o estado no verificable. Las IAAS son registros de campos 1–4, no episodios únicos; germen documentado no implica IAAS.")
+        render_active_map(st, snapshot, plano_sel, APP_ROOT, _darken_plot)
 
         st.markdown("---")
 
-        # --- Curva epidémica (Histórico total = principal + historicoN) ---
+        # --- Curvas de eventos confirmados, no de renglones repetidos de censo ---
+        def mostrar_curva_eventos(by, titulo, slider_key, record_label):
+            st.subheader(titulo)
+            try:
+                df_hist = get_historico_total(gid_map, HIST_FOLDER_ID)
+                df_union = pd.concat([df_hist, df_vig_opts], ignore_index=True, sort=False)
+                serie, audit = deduplicated_event_curve(df_union, plano_sel, by)
+                st.caption(f"Agrupación conservadora por episodio exacto, tipo de IAAS e inicio; {audit['deduplicated_snapshot_slots']} registros repetidos agrupados, {audit['incomplete_confirmed_slots']} sin clave completa, {audit['ambiguous_sector_events']} eventos con sector no verificable, {audit['ambiguous_capture_dates']} fechas de captura discordantes y {audit['capture_date_missing']} fechas faltantes. Las exclusiones no se grafican.")
+                if serie.empty:
+                    st.info("No hay eventos confirmados con clave y fecha verificables para esta vista; no se presentan ceros inferidos.")
+                    return
+                dias = st.slider("Rango de días", 14, 365, 60, key=slider_key)
+                fmax = serie["fecha_dia"].max()
+                serie = serie.loc[serie.fecha_dia >= fmax-pd.Timedelta(days=dias)].copy()
+                serie["fecha_label"] = serie.fecha_dia.dt.strftime("%d/%m/%Y")
+                fig = px.bar(serie,x="fecha_label",y="registros",labels={"fecha_label":"Fecha","registros":record_label})
+                _darken_plot(fig); fig.update_xaxes(type="category",tickangle=-30)
+                st.plotly_chart(fig,use_container_width=True)
+                st.caption(f"Frecuencia de eventos confirmados identificables por fecha, no una tasa de incidencia. Sin identificador único de evento, la agrupación puede juntar eventos del mismo tipo e inicio. Vista: {plano_sel}.")
+            except Exception:
+                st.error("No se pudo generar la curva de eventos con los datos autorizados.")
+
         if mostrar_curva_epidemica:
-            st.subheader("📈 Curva Epidémica de IAAS (inicio de síntomas)")
-            try:
-                df_hist = get_historico_total(gid_map, HIST_FOLDER_ID)
-                df_union = pd.concat([df_hist, df_vig], ignore_index=True, sort=False)
-                tmp = filtra_por_piso(df_union.copy(), plano_sel)
-                if tmp.empty:
-                    st.info("No hay datos para construir la curva en esta vista.")
-                else:
-                    id_cols = [c for c in ["nss", "cama", "ap_paterno", "ap_materno", "nombre"] if c in tmp.columns]
-                    eventos = []
-                    for i in range(1, 5):
-                        dcol = f"fec_inicio_iaas_{i}"
-                        icol = f"iaas_{i}"
-                        if dcol not in tmp.columns:
-                            continue
-                        mask_dt = tmp[dcol].notna()
-                        if icol in tmp.columns:
-                            mask_iaas = tmp[icol].map(_es_si)
-                            mask = mask_dt & mask_iaas
-                        else:
-                            mask = mask_dt
-                        if mask.any():
-                            cols_take = id_cols + [dcol]
-                            df_i = tmp.loc[mask, cols_take].copy()
-                            df_i = df_i.rename(columns={dcol: "fec_inicio_iaas"})
-                            eventos.append(df_i)
-                    if not eventos:
-                        st.info("No hay fechas de inicio de IAAS registradas.")
-                    else:
-                        ev = pd.concat(eventos, ignore_index=True)
-
-                        serie = (
-                            ev.groupby(ev["fec_inicio_iaas"].dt.date)
-                              .size().reset_index(name="iaas_nuevas")
-                              .rename(columns={"fec_inicio_iaas": "fecha_dia"})
-                        )
-                        serie["fecha_dt"] = pd.to_datetime(serie["fecha_dia"])
-                        dias = st.slider("Rango de días para la curva", 14, 365, 60, key="slider_curva_inicio")
-                        fmax = serie["fecha_dt"].max()
-                        if pd.notna(fmax):
-                            desde = fmax - pd.Timedelta(days=dias)
-                            serie = serie[serie["fecha_dt"] >= desde]
-                        serie["fecha_label"] = serie["fecha_dt"].dt.strftime("%d/%m/%Y")
-
-                        fig_inc = px.bar(
-                            serie, x="fecha_label", y="iaas_nuevas",
-                            labels={"fecha_label": "Fecha", "iaas_nuevas": "IAAS nuevas"}
-                        )
-                        _darken_plot(fig_inc)
-                        fig_inc.update_xaxes(type="category", tickangle=-30)
-                        st.plotly_chart(fig_inc, use_container_width=True)
-                        st.caption(f"Incidencia diaria por fecha de inicio – Vista: {plano_sel}.")
-            except Exception as e:
-                st.error(f"No se pudo calcular la curva epidémica: {e}")
-
-        # --- Captura en INOSO por fec_captura_1..4 (Histórico total) ---
+            mostrar_curva_eventos("onset","📈 Curva epidémica de IAAS confirmadas (inicio)","slider_curva_inicio","Eventos confirmados agrupados")
         if mostrar_curva_captura:
-            st.subheader("📊 Captura en INOSO (por fecha de captura)")
-            try:
-                df_hist = get_historico_total(gid_map, HIST_FOLDER_ID)
-                df_union = pd.concat([df_hist, df_vig], ignore_index=True, sort=False)
-                tmp = filtra_por_piso(df_union.copy(), plano_sel)
-
-                if tmp.empty:
-                    st.info("No hay datos para la curva de captura en esta vista.")
-                else:
-                    id_cols = [c for c in ["nss", "cama", "ap_paterno", "ap_materno", "nombre"] if c in tmp.columns]
-                    caps = []
-                    for i in range(1, 5):
-                        dcol = f"fec_captura_{i}"
-                        if dcol not in tmp.columns:
-                            continue
-                        mask = tmp[dcol].notna()
-                        if mask.any():
-                            cols_take = id_cols + [dcol]
-                            df_i = tmp.loc[mask, cols_take].copy()
-                            df_i = df_i.rename(columns={dcol: "fec_captura"})
-                            caps.append(df_i)
-
-                    if not caps:
-                        st.info("No hay fechas de captura registradas (fec_captura_1..4).")
-                    else:
-                        cap = pd.concat(caps, ignore_index=True)
-
-                        serie = (
-                            cap.groupby(cap["fec_captura"].dt.date)
-                               .size().reset_index(name="casos")
-                               .rename(columns={"fec_captura": "fecha_dia"})
-                        )
-                        serie["fecha_dt"] = pd.to_datetime(serie["fecha_dia"])
-                        dias = st.slider("Rango de días para captura", 14, 365, 60, key="slider_cap")
-                        fmax = serie["fecha_dt"].max()
-                        if pd.notna(fmax):
-                            desde = fmax - pd.Timedelta(days=dias)
-                            serie = serie[serie["fecha_dt"] >= desde]
-                        serie["fecha_label"] = serie["fecha_dt"].dt.strftime("%d/%m/%Y")
-
-                        fig_cap = px.bar(
-                            serie, x="fecha_label", y="casos",
-                            labels={"fecha_label": "Fecha", "casos": "Casos/día"}
-                        )
-                        _darken_plot(fig_cap)
-                        fig_cap.update_xaxes(type="category", tickangle=-30)
-                        st.plotly_chart(fig_cap, use_container_width=True)
-                        st.caption(f"Capturas diarias en INOSO – Vista: {plano_sel}.")
-            except Exception as e:
-                st.error(f"No se pudo calcular la captura INOSO: {e}")
+            mostrar_curva_eventos("capture","📊 Captura INOSO de IAAS confirmadas","slider_cap","Eventos con fecha de captura verificable")
 
         # --- Reporte de cultivos ---
         if mostrar_reporte_cult:
-            st.subheader("🧪 Reporte de cultivos")
+            st.subheader("🧪 Reporte de cultivos en camas ocupadas conciliadas")
             try:
                 df_v = df_vig.copy()
                 if df_v.empty:
@@ -827,12 +704,12 @@ def modulo_vigilancia():
                         drop_cols = {"Unnamed: 0", "index", "no_cultivo", "cultivo", "fec_ingreso"}
                         cols = [c for c in df_lab.columns if c not in drop_cols]
                         st.dataframe(df_lab[cols], use_container_width=True)
-            except Exception as e:
-                st.error(f"No se pudo generar el reporte de cultivos: {e}")
+            except Exception:
+                st.error("No se pudo generar el reporte de cultivos. Verifica el acceso o los datos autorizados.")
 
         # --- Censo nominal ---
         if mostrar_censo:
-            st.subheader("📒 Censo nominal")
+            st.subheader("📒 Censo nominal de camas ocupadas conciliadas con IAAS registrada")
             try:
                 df_v = df_censo.copy()
                 if df_v.empty:
@@ -840,7 +717,7 @@ def modulo_vigilancia():
                 else:
                     cols_iaas = _iaas_cols(df_v)
                     if cols_iaas:
-                        df_v = df_v[df_v[cols_iaas].applymap(_es_si).any(axis=1)]
+                        df_v = df_v[df_v[cols_iaas].map(_es_si).any(axis=1)]
                     keep = [
                         "cama", "status_paciente", "servicio", "fec_ingreso", "ap_paterno", "ap_materno", "nombre", "nss",
                         "ag_med", "edad", "sexo", "iaas_1", "iaas_2", "iaas_3", "iaas_4",
@@ -852,8 +729,8 @@ def modulo_vigilancia():
                         st.info("No se encontraron las columnas esperadas para el censo.")
                     else:
                         st.dataframe(df_v[cols_finales], use_container_width=True)
-            except Exception as e:
-                st.error(f"No se pudo mostrar el censo nominal: {e}")
+            except Exception:
+                st.error("No se pudo mostrar el censo nominal. Verifica el acceso o los datos autorizados.")
 
     # --------- Cintilla de actualización ---------
     import os as _os
@@ -886,10 +763,10 @@ if st.session_state.menu is None:
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         st.markdown("###")
-        if st.button("📊 Riesgos de IAAS por cama", use_container_width=True):
-            st.session_state.menu = "riesgo"
-        if st.button("🔍 Vigilancia activa", use_container_width=True):
-            st.session_state.menu = "vigilancia"
+        st.button("📊 Histórico de IAAS por cama", use_container_width=True,
+                  on_click=lambda: st.session_state.update(menu="riesgo"))
+        st.button("🔍 Vigilancia activa", use_container_width=True,
+                  on_click=lambda: st.session_state.update(menu="vigilancia"))
 
 elif st.session_state.menu == "riesgo":
     modulo_riesgo()
