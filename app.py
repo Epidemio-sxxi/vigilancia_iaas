@@ -9,6 +9,8 @@ from datetime import datetime
 from typing import Optional, List
 from pathlib import Path
 from rediaas_private import require_active_access, service_account_info
+from rediaas_mapa_activo import (read_worksheet_matrix, parse_dates, build_snapshot,
+    summary, active_source_positions, render_active_map, deduplicated_event_curve)
 
 APP_ROOT = Path(__file__).resolve().parent
 
@@ -187,7 +189,7 @@ def _leer_tab(sheet_id: str, tab_name: str, gid_map: dict) -> pd.DataFrame:
         gc = _gc_client()
         sh = gc.open_by_key(sheet_id)
         ws = sh.worksheet(tab_name)
-        df = pd.DataFrame(ws.get_all_records())
+        df = read_worksheet_matrix(ws.get_all_values(), tab_name)
     except WorksheetNotFound:
         # El llamador solo puede intentar el nombre alternativo de la hoja.
         raise
@@ -210,7 +212,7 @@ def _leer_tab(sheet_id: str, tab_name: str, gid_map: dict) -> pd.DataFrame:
 
     for c in fecha_cols_basicas + fecha_cols_nuevas:
         if c in df.columns:
-            df[c] = pd.to_datetime(df[c], errors="coerce", dayfirst=True)
+            df[c] = parse_dates(df[c])
 
     return df
 
@@ -228,7 +230,10 @@ def get_vigilancia(gid_map: dict) -> pd.DataFrame:
 
 
 def get_historico(gid_map: dict) -> pd.DataFrame:
-    return _leer_tab(SHEET_ID, "Histórico", gid_map)
+    df = _leer_tab(SHEET_ID, "Histórico", gid_map)
+    if df.attrs.get("historico_header_repaired"):
+        st.caption("Histórico: se corrigió únicamente el patrón reconocido de encabezados duplicados al leer; no se modificó la hoja fuente.")
+    return df
 
 
 def listar_archivos_historicos(folder_id: str) -> List[dict]:
@@ -274,8 +279,7 @@ def leer_historico_por_id(spreadsheet_id: str) -> pd.DataFrame:
         gc = _gc_client()
         sh = gc.open_by_key(spreadsheet_id)
         ws = sh.worksheet("Histórico")
-        data = ws.get_all_records()
-        df = pd.DataFrame(data)
+        df = read_worksheet_matrix(ws.get_all_values(), "Histórico")
         if df.empty:
             return df
 
@@ -290,7 +294,7 @@ def leer_historico_por_id(spreadsheet_id: str) -> pd.DataFrame:
 
         for c in fecha_cols_basicas + fecha_cols_nuevas:
             if c in df.columns:
-                df[c] = pd.to_datetime(df[c], errors="coerce", dayfirst=True)
+                df[c] = parse_dates(df[c])
 
         return df
     except Exception:
@@ -326,17 +330,8 @@ def get_historico_total(gid_map: dict, folder_id: str) -> pd.DataFrame:
 
     df = pd.concat(frames, ignore_index=True, sort=False)
 
-    # Deduplicación razonable
-    cols_pref = [
-        "fecha_reporte", "nss", "cama", "nombre", "ap_paterno", "ap_materno",
-        "fec_ingreso", "servicio", "piso"
-    ]
-    cols_dedup = [c for c in cols_pref if c in df.columns]
-
-    if cols_dedup:
-        df = df.drop_duplicates(subset=cols_dedup, keep="last")
-    else:
-        df = df.drop_duplicates()
+    # Solo filas idénticas aquí; la curva agrupa eventos y audita discordancias.
+    df = df.drop_duplicates()
 
     return df
 
@@ -573,22 +568,10 @@ def modulo_vigilancia():
 
 def _render_vigilancia(df_vig_opts, gid_map):
     st.markdown("#### Selecciona el sector del hospital:")
-    piso_col = None
-    if not df_vig_opts.empty:
-        cols_norm = {str(c).strip().lower(): c for c in df_vig_opts.columns}
-        piso_col = cols_norm.get("piso")
-
-    opciones_raw = []
-    if piso_col:
-        opciones_raw = sorted(
-            df_vig_opts[piso_col].dropna().astype(str).map(str.strip).unique()
-        )
-
-    pisos_base = ORDER_PISOS.copy()
-    base_norm = {_norm_piso(p) for p in pisos_base}
-    extras = [o for o in opciones_raw if _norm_piso(o) not in base_norm]
-
-    opciones_sector = ["UMAE completa"] + pisos_base + sorted(extras)
+    coords = pd.read_csv(APP_ROOT / "plantilla_coordenadas_camas.csv", dtype={"cama": str})
+    snapshot = build_snapshot(df_vig_opts, coords)
+    available = set(snapshot.beds.piso.unique())
+    opciones_sector = ["UMAE completa"] + [x for x in ORDER_PISOS if x in available] + sorted(available-set(ORDER_PISOS))
 
     col_sel_only = st.columns([1.1])[0]
     with col_sel_only:
@@ -600,22 +583,10 @@ def _render_vigilancia(df_vig_opts, gid_map):
             key="sel_piso"
         )
 
-    # --------- Preparamos data filtrada según selección ---------
-    df_vig = df_vig_opts.copy()
-    df_vig = filtra_por_piso(df_vig, plano_sel)
-    df_censo = df_vig[_es_paciente(df_vig)].copy()
-
-    # Para la vista con plano, mostramos PNG si no es UMAE completa
-    if _norm_piso(plano_sel) not in {"UMAE COMPLETA", "UMAE", "TODOS", "ALL"}:
-        col_sel, col_plano = st.columns([1.1, 3.9])
-        with col_sel:
-            st.empty()
-        with col_plano:
-            imagen_path = APP_ROOT / "data" / "planos" / f"{plano_sel}.png"
-            if plano_sel in ORDER_PISOS and plano_sel != "UCI" and imagen_path.is_file():
-                st.image(str(imagen_path), use_container_width=True, caption=f"Plano sector {plano_sel}")
-            else:
-                st.caption("No hay imagen para este sector. (Coloca un PNG en data/planos con el nombre del piso).")
+    # Cotejo actual por cama exacta; posiciones válidas alimentan solo la vista activa.
+    positions = active_source_positions(snapshot, plano_sel)
+    df_censo = df_vig_opts.reset_index(drop=True).iloc[positions].copy()
+    df_vig = df_censo.copy()
 
     # --------- Fila 2: Izquierda (módulos) + Derecha (info/servicios/contenidos)
     col_left, col_right = st.columns([1.1, 3.9])
@@ -630,134 +601,50 @@ def _render_vigilancia(df_vig_opts, gid_map):
     with col_right:
         # ===== Información general =====
         st.markdown("### Información general")
-        total_pac    = int(len(df_censo))
-        iaas_total   = contar_iaas_totales(df_censo)
-        pacs_iaas    = contar_pacientes_con_iaas(df_censo)
-        cultivos_cnt = contar_cultivos_si(df_vig)
-        micro_cnt    = contar_microorganismos_si(df_vig)
-
-        cA, cB, cB2, cC, cD = st.columns(5)
-        with cA:  stat_card(total_pac, "Total de pacientes",   "#6C63FF", "🛏️")
-        with cB:  stat_card(iaas_total, "IAAS",                 "#2ECC71", "🩺")
-        with cB2: stat_card(pacs_iaas,  "Pacientes con IAAS",   "#E74C3C", "👤")
-        with cC:  stat_card(cultivos_cnt, "Cultivos",           "#1E90FF", "🧪")
-        with cD:  stat_card(micro_cnt,    "Microorganismos",    "#F39C12", "🔬")
+        counts = summary(snapshot, plano_sel)
+        cA,cB,cC = st.columns(3)
+        with cA: stat_card(counts["occupied_verified"], "Camas ocupadas conciliadas", "#6C63FF", "🛏️")
+        with cB: stat_card(counts["confirmed_slots"], "IAAS confirmadas (registros)", "#EF4444", "🩺")
+        with cC: stat_card(counts["occupied_with_confirmed"], "Camas con IAAS confirmada", "#E74C3C", "👤")
+        cD,cE,cF = st.columns(3)
+        with cD: stat_card(counts["signaled_slots"], "IAAS señaladas sin validar (registros)", "#F97316", "⚠️")
+        with cE: stat_card(counts["occupied_extra_precautions"], "Camas con precauciones adicionales", "#A78BFA", "🛡️")
+        with cF: stat_card(counts["occupied_documented_germs"], "Camas con microorganismo documentado", "#F39C12", "🔬")
+        st.caption(f"Catálogo: {counts['catalog_beds']} camas; {counts['no_census_record']} sin registro en censo; {counts['excluded_discordance']} con discordancia o estado no verificable. Las IAAS son registros de campos 1–4, no episodios únicos; germen documentado no implica IAAS.")
+        render_active_map(st, snapshot, plano_sel, APP_ROOT, _darken_plot)
 
         st.markdown("---")
 
-        # --- Curva epidémica (Histórico total = principal + historicoN) ---
+        # --- Curvas de eventos confirmados, no de renglones repetidos de censo ---
+        def mostrar_curva_eventos(by, titulo, slider_key, record_label):
+            st.subheader(titulo)
+            try:
+                df_hist = get_historico_total(gid_map, HIST_FOLDER_ID)
+                df_union = pd.concat([df_hist, df_vig_opts], ignore_index=True, sort=False)
+                serie, audit = deduplicated_event_curve(df_union, plano_sel, by)
+                st.caption(f"Agrupación conservadora por episodio exacto, tipo de IAAS e inicio; {audit['deduplicated_snapshot_slots']} registros repetidos agrupados, {audit['incomplete_confirmed_slots']} sin clave completa, {audit['ambiguous_sector_events']} eventos con sector no verificable, {audit['ambiguous_capture_dates']} fechas de captura discordantes y {audit['capture_date_missing']} fechas faltantes. Las exclusiones no se grafican.")
+                if serie.empty:
+                    st.info("No hay eventos confirmados con clave y fecha verificables para esta vista; no se presentan ceros inferidos.")
+                    return
+                dias = st.slider("Rango de días", 14, 365, 60, key=slider_key)
+                fmax = serie["fecha_dia"].max()
+                serie = serie.loc[serie.fecha_dia >= fmax-pd.Timedelta(days=dias)].copy()
+                serie["fecha_label"] = serie.fecha_dia.dt.strftime("%d/%m/%Y")
+                fig = px.bar(serie,x="fecha_label",y="registros",labels={"fecha_label":"Fecha","registros":record_label})
+                _darken_plot(fig); fig.update_xaxes(type="category",tickangle=-30)
+                st.plotly_chart(fig,use_container_width=True)
+                st.caption(f"Frecuencia de eventos confirmados identificables por fecha, no una tasa de incidencia. Sin identificador único de evento, la agrupación puede juntar eventos del mismo tipo e inicio. Vista: {plano_sel}.")
+            except Exception:
+                st.error("No se pudo generar la curva de eventos con los datos autorizados.")
+
         if mostrar_curva_epidemica:
-            st.subheader("📈 Curva Epidémica de IAAS (inicio de síntomas)")
-            try:
-                df_hist = get_historico_total(gid_map, HIST_FOLDER_ID)
-                df_union = pd.concat([df_hist, df_vig], ignore_index=True, sort=False)
-                tmp = filtra_por_piso(df_union.copy(), plano_sel)
-                if tmp.empty:
-                    st.info("No hay datos para construir la curva en esta vista.")
-                else:
-                    id_cols = [c for c in ["nss", "cama", "ap_paterno", "ap_materno", "nombre"] if c in tmp.columns]
-                    eventos = []
-                    for i in range(1, 5):
-                        dcol = f"fec_inicio_iaas_{i}"
-                        icol = f"iaas_{i}"
-                        if dcol not in tmp.columns:
-                            continue
-                        mask_dt = tmp[dcol].notna()
-                        if icol in tmp.columns:
-                            mask_iaas = tmp[icol].map(_es_si)
-                            mask = mask_dt & mask_iaas
-                        else:
-                            mask = mask_dt
-                        if mask.any():
-                            cols_take = id_cols + [dcol]
-                            df_i = tmp.loc[mask, cols_take].copy()
-                            df_i = df_i.rename(columns={dcol: "fec_inicio_iaas"})
-                            eventos.append(df_i)
-                    if not eventos:
-                        st.info("No hay fechas de inicio de IAAS registradas.")
-                    else:
-                        ev = pd.concat(eventos, ignore_index=True)
-
-                        serie = (
-                            ev.groupby(ev["fec_inicio_iaas"].dt.date)
-                              .size().reset_index(name="iaas_nuevas")
-                              .rename(columns={"fec_inicio_iaas": "fecha_dia"})
-                        )
-                        serie["fecha_dt"] = pd.to_datetime(serie["fecha_dia"])
-                        dias = st.slider("Rango de días para la curva", 14, 365, 60, key="slider_curva_inicio")
-                        fmax = serie["fecha_dt"].max()
-                        if pd.notna(fmax):
-                            desde = fmax - pd.Timedelta(days=dias)
-                            serie = serie[serie["fecha_dt"] >= desde]
-                        serie["fecha_label"] = serie["fecha_dt"].dt.strftime("%d/%m/%Y")
-
-                        fig_inc = px.bar(
-                            serie, x="fecha_label", y="iaas_nuevas",
-                            labels={"fecha_label": "Fecha", "iaas_nuevas": "IAAS nuevas"}
-                        )
-                        _darken_plot(fig_inc)
-                        fig_inc.update_xaxes(type="category", tickangle=-30)
-                        st.plotly_chart(fig_inc, use_container_width=True)
-                        st.caption(f"Incidencia diaria por fecha de inicio – Vista: {plano_sel}.")
-            except Exception:
-                st.error("No se pudo calcular la curva epidémica. Verifica el acceso o los datos autorizados.")
-
-        # --- Captura en INOSO por fec_captura_1..4 (Histórico total) ---
+            mostrar_curva_eventos("onset","📈 Curva epidémica de IAAS confirmadas (inicio)","slider_curva_inicio","Eventos confirmados agrupados")
         if mostrar_curva_captura:
-            st.subheader("📊 Captura en INOSO (por fecha de captura)")
-            try:
-                df_hist = get_historico_total(gid_map, HIST_FOLDER_ID)
-                df_union = pd.concat([df_hist, df_vig], ignore_index=True, sort=False)
-                tmp = filtra_por_piso(df_union.copy(), plano_sel)
-
-                if tmp.empty:
-                    st.info("No hay datos para la curva de captura en esta vista.")
-                else:
-                    id_cols = [c for c in ["nss", "cama", "ap_paterno", "ap_materno", "nombre"] if c in tmp.columns]
-                    caps = []
-                    for i in range(1, 5):
-                        dcol = f"fec_captura_{i}"
-                        if dcol not in tmp.columns:
-                            continue
-                        mask = tmp[dcol].notna()
-                        if mask.any():
-                            cols_take = id_cols + [dcol]
-                            df_i = tmp.loc[mask, cols_take].copy()
-                            df_i = df_i.rename(columns={dcol: "fec_captura"})
-                            caps.append(df_i)
-
-                    if not caps:
-                        st.info("No hay fechas de captura registradas (fec_captura_1..4).")
-                    else:
-                        cap = pd.concat(caps, ignore_index=True)
-
-                        serie = (
-                            cap.groupby(cap["fec_captura"].dt.date)
-                               .size().reset_index(name="casos")
-                               .rename(columns={"fec_captura": "fecha_dia"})
-                        )
-                        serie["fecha_dt"] = pd.to_datetime(serie["fecha_dia"])
-                        dias = st.slider("Rango de días para captura", 14, 365, 60, key="slider_cap")
-                        fmax = serie["fecha_dt"].max()
-                        if pd.notna(fmax):
-                            desde = fmax - pd.Timedelta(days=dias)
-                            serie = serie[serie["fecha_dt"] >= desde]
-                        serie["fecha_label"] = serie["fecha_dt"].dt.strftime("%d/%m/%Y")
-
-                        fig_cap = px.bar(
-                            serie, x="fecha_label", y="casos",
-                            labels={"fecha_label": "Fecha", "casos": "Casos/día"}
-                        )
-                        _darken_plot(fig_cap)
-                        fig_cap.update_xaxes(type="category", tickangle=-30)
-                        st.plotly_chart(fig_cap, use_container_width=True)
-                        st.caption(f"Capturas diarias en INOSO – Vista: {plano_sel}.")
-            except Exception:
-                st.error("No se pudo calcular la captura INOSO. Verifica el acceso o los datos autorizados.")
+            mostrar_curva_eventos("capture","📊 Captura INOSO de IAAS confirmadas","slider_cap","Eventos con fecha de captura verificable")
 
         # --- Reporte de cultivos ---
         if mostrar_reporte_cult:
-            st.subheader("🧪 Reporte de cultivos")
+            st.subheader("🧪 Reporte de cultivos en camas ocupadas conciliadas")
             try:
                 df_v = df_vig.copy()
                 if df_v.empty:
@@ -822,7 +709,7 @@ def _render_vigilancia(df_vig_opts, gid_map):
 
         # --- Censo nominal ---
         if mostrar_censo:
-            st.subheader("📒 Censo nominal")
+            st.subheader("📒 Censo nominal de camas ocupadas conciliadas con IAAS registrada")
             try:
                 df_v = df_censo.copy()
                 if df_v.empty:
