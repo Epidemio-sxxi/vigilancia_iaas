@@ -514,6 +514,10 @@ def stat_card(value: int, label: str, color_bg: str, icon: str):
 # ======================================================
 
 def modulo_riesgo():
+    from rediaas_historico_anual import render_historico
+    render_historico(st, _darken_plot, root=os.path.dirname(os.path.abspath(__file__)))
+
+def modulo_riesgo_legacy():
     st.subheader("🛏️ Mapa de Riesgo de IAAS por Cama")
 
     @st.cache_data
@@ -886,7 +890,7 @@ if st.session_state.menu is None:
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         st.markdown("###")
-        if st.button("📊 Riesgos de IAAS por cama", use_container_width=True):
+        if st.button("📊 Histórico de IAAS por cama", use_container_width=True):
             st.session_state.menu = "riesgo"
         if st.button("🔍 Vigilancia activa", use_container_width=True):
             st.session_state.menu = "vigilancia"
